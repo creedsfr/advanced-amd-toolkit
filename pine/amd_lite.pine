@@ -1,0 +1,129 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// SPDX-License-Identifier: MPL-2.0
+// AMD Lite — standalone original companion. No imported modules.
+//@version=6
+indicator("AMD Lite • Session Range & Relative Divergence", overlay=true)
+
+string G = "Session range"
+rangeSession = input.session("2000-0000", "Range session", group=G)
+zone = input.string("America/New_York", "Session timezone", options=["America/New_York","America/Chicago","Etc/UTC","Europe/London","Asia/Tokyo"], group=G)
+showZone = input.bool(true, "Shade observed session", group=G)
+showSweeps = input.bool(true, "Mark first sweep of either boundary", group=G)
+rangeInk = input.color(color.rgb(111,161,216), "Range color", group=G)
+
+string D = "Displacement"
+showImpulse = input.bool(true, "Mark confirmed displacement", group=D)
+atrLength = input.int(14, "ATR lookback", minval=2, group=D)
+minATR = input.float(1.0, "Minimum body / prior ATR", minval=0.1, step=0.1, group=D)
+minShare = input.float(0.6, "Minimum body / candle range", minval=0.1, maxval=1.0, step=0.05, group=D)
+
+string R = "Relative divergence (experimental)"
+showRel = input.bool(false, "Mark relative divergence", group=R)
+comparison = input.symbol("CME_MINI:ES1!", "Comparison symbol", group=R)
+lookback = input.int(20, "Prior bars for range comparison", minval=2, maxval=200, group=R)
+
+string F = "Context"
+showEMA = input.bool(false, "Show EMA", group=F)
+emaLength = input.int(21, "EMA length", minval=2, group=F)
+showVWAP = input.bool(false, "Show chart session VWAP", group=F)
+
+bool supported = timeframe.isintraday and chart.is_standard
+bool inSession = supported and not na(time(timeframe.period, rangeSession, zone))
+bool entered = inSession and not inSession[1]
+bool exited = not inSession and inSession[1]
+
+var float formingHigh = na
+var float formingLow = na
+var float lockedHigh = na
+var float lockedLow = na
+var bool observedStart = false
+var bool highTaken = false
+var bool lowTaken = false
+var int lastClose = na
+bool highSweep = false
+bool lowSweep = false
+
+// Only commit range state on confirmed chart bars.
+// The first loaded bar cannot establish an observed session entry.
+// A discontinuity within an observed range invalidates that range.
+if supported and barstate.isconfirmed
+    if entered
+        formingHigh := high
+        formingLow := low
+        lockedHigh := na
+        lockedLow := na
+        highTaken := false
+        lowTaken := false
+        observedStart := not barstate.isfirst
+        lastClose := time_close
+    else if inSession
+        if observedStart and not na(lastClose) and time != lastClose
+            observedStart := false
+        formingHigh := na(formingHigh) ? high : math.max(formingHigh, high)
+        formingLow := na(formingLow) ? low : math.min(formingLow, low)
+        lastClose := time_close
+    if exited
+        if observedStart and not na(formingHigh) and not na(formingLow) and time == lastClose
+            lockedHigh := formingHigh
+            lockedLow := formingLow
+        else
+            lockedHigh := na
+            lockedLow := na
+        observedStart := false
+        formingHigh := na
+        formingLow := na
+    if not inSession and not na(lockedHigh) and not na(lockedLow)
+        // A wick through a boundary followed by a close back inside the entire
+        // range. Each side fires once per observed range.
+        highSweep := not highTaken and high > lockedHigh and close < lockedHigh and close > lockedLow
+        lowSweep := not lowTaken and low < lockedLow and close > lockedLow and close < lockedHigh
+        highTaken := highTaken or highSweep
+        lowTaken := lowTaken or lowSweep
+
+plot(supported ? (inSession ? (observedStart ? formingHigh : na) : lockedHigh) : na,
+     "Session high", color=rangeInk, linewidth=2, style=plot.style_linebr)
+plot(supported ? (inSession ? (observedStart ? formingLow : na) : lockedLow) : na,
+     "Session low", color=rangeInk, linewidth=2, style=plot.style_linebr)
+bgcolor(showZone and inSession ? color.new(rangeInk, 92) : na, title="Range session")
+plotshape(showSweeps and highSweep, title="High sweep", style=shape.triangledown,
+     location=location.abovebar, color=color.rgb(225,99,116), size=size.tiny, text="H")
+plotshape(showSweeps and lowSweep, title="Low sweep", style=shape.triangleup,
+     location=location.belowbar, color=color.rgb(60,188,160), size=size.tiny, text="L")
+
+float priorATR = ta.atr(atrLength)[1]
+float body = math.abs(close-open)
+float candleRange = high-low
+bool impulse = supported and barstate.isconfirmed and not na(priorATR) and priorATR > 0 and candleRange > 0 and body >= minATR*priorATR and body >= minShare*candleRange
+bool upImpulse = impulse and close > open
+bool downImpulse = impulse and close < open
+plotshape(showImpulse and upImpulse, title="Up displacement", style=shape.circle, location=location.belowbar, size=size.tiny, color=color.rgb(60,188,160))
+plotshape(showImpulse and downImpulse, title="Down displacement", style=shape.circle, location=location.abovebar, size=size.tiny, color=color.rgb(225,99,116))
+
+// A rolling-range comparison, not a swing-pivot SMT implementation.
+// Require matching bar timestamps and non-missing source values.
+float priorHigh = ta.highest(high[1], lookback)
+float priorLow = ta.lowest(low[1], lookback)
+[peerOpenTime,peerCloseTime,peerHigh,peerLow,peerPriorHigh,peerPriorLow] = request.security(comparison, timeframe.period, [time,time_close,high,low,ta.highest(high[1],lookback),ta.lowest(low[1],lookback)], gaps=barmerge.gaps_on, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+bool hasPeer = not na(peerOpenTime) and peerOpenTime == time and peerCloseTime == time_close and not na(peerHigh) and not na(peerLow) and not na(peerPriorHigh) and not na(peerPriorLow)
+bool relHigh = supported and barstate.isconfirmed and hasPeer and not na(priorHigh) and high > priorHigh and peerHigh <= peerPriorHigh
+bool relLow = supported and barstate.isconfirmed and hasPeer and not na(priorLow) and low < priorLow and peerLow >= peerPriorLow
+plotshape(showRel and relHigh, title="Relative new high", style=shape.xcross, location=location.abovebar, size=size.tiny, color=color.orange)
+plotshape(showRel and relLow, title="Relative new low", style=shape.xcross, location=location.belowbar, size=size.tiny, color=color.aqua)
+
+float ema = ta.ema(close, emaLength)
+float vwap = ta.vwap(hlc3)
+plot(showEMA and supported ? ema : na, "EMA", color=color.new(color.orange,15))
+plot(showVWAP and supported ? vwap : na, "Session VWAP", color=color.new(color.purple,15))
+
+var table panel = table.new(position.top_right, 1, 2, border_width=0)
+if barstate.islast
+    string state = not supported ? "Use standard intraday candles" : inSession ? (observedStart ? "Range building" : "Incomplete range") : not na(lockedHigh) ? "Range locked" : "Waiting for complete session"
+    table.cell(panel, 0, 0, state, text_color=color.white, bgcolor=color.rgb(28,41,52))
+    table.cell(panel, 0, 1, showRel ? (hasPeer ? "Comparison aligned" : "Comparison unavailable / unaligned") : "Relative divergence off", text_color=color.white, bgcolor=color.rgb(28,41,52))
+
+alertcondition(showSweeps and highSweep, "Range high sweep", "Price exceeded the locked high and closed inside the range.")
+alertcondition(showSweeps and lowSweep, "Range low sweep", "Price exceeded the locked low and closed inside the range.")
+alertcondition(showImpulse and upImpulse, "Up displacement", "Confirmed candle met the up displacement thresholds.")
+alertcondition(showImpulse and downImpulse, "Down displacement", "Confirmed candle met the down displacement thresholds.")
+alertcondition(showRel and relHigh, "Relative new high", "Chart exceeded its prior high; comparison did not.")
+alertcondition(showRel and relLow, "Relative new low", "Chart exceeded its prior low; comparison did not.")
